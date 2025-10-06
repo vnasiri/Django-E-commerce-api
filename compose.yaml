@@ -1,0 +1,234 @@
+networks:
+  backend:
+    driver: bridge 
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    command: ./wait-for-it.sh db:5432 -- ./entrypoint.sh
+    ports:
+      - 8000:8000
+    env_file:
+      - ./.env
+    environment:
+      - PATH=/app/.venv/bin:$PATH
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - app-venv:/app/.venv
+      - static_volume:/app/static
+      - media_volume:/app/media
+    develop:
+      watch:
+        - action: rebuild
+          path: .
+          target: /app
+        - action: rebuild
+          path: ./uv.lock
+        - action: rebuild
+          path: ./pyproject.toml
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://0.0.0.0:8000/web/health/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.50'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: on-failure
+    init: true  # Added to help with volume permissions
+    networks:
+      - backend 
+
+  redis:
+    image: redis:8.2
+    ports:
+      - 6379:6379
+    restart: always
+    volumes:
+      - redis-data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - backend 
+
+  celery:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    env_file:
+      - ./.env
+    command: ["celery", "-A", "ecommerce", "worker", "--loglevel=info"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - app-venv:/app/.venv
+    environment:
+    - PATH=/app/.venv/bin:$PATH
+    healthcheck:
+      test: ["CMD", "celery", "-A", "ecommerce", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    init: true 
+    networks:
+      - backend
+    restart: on-failure
+    
+  # celery-beat:
+  #   build:
+  #     context: .
+  #     dockerfile: ./Dockerfile
+  #   env_file:
+  #     - ./.env
+  #   command: ["celery", "-A", "ecommerce", "beat", "--loglevel=info"]
+  #   depends_on:
+  #     redis:
+  #       condition: service_healthy
+  #     db:
+  #       condition: service_healthy
+  #     celery:
+  #       condition: service_healthy
+  #   environment:
+  #     - PATH=/app/.venv/bin:$PATH
+  #   healthcheck:
+  #     test: ["CMD", "celery", "-A", "ecommerce", "inspect", "ping"]
+  #     interval: 30s
+  #     timeout: 10s
+  #     retries: 3
+  #   volumes:
+  #     - .:/app
+  #     - app-venv:/app/.venv
+  #   init: true
+  #   restart: on-failure
+
+  flower:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    env_file:
+      - ./.env
+    command: ["celery", "-A",  "ecommerce", "flower", "--port=5555"]
+    ports:
+      - 5555:5555
+    depends_on:
+      redis:
+        condition: service_healthy
+      celery: 
+        condition: service_healthy
+    environment:
+      - DEBUG=${DEBUG}
+      - CELERY_BROKER_URL=${REDIS_URL}
+      - CELERY_BACKEND=${REDIS_URL}
+    networks:
+      - backend
+    volumes:
+      - .:/app
+      - app-venv:/app/.venv
+  smtp4dev:
+    image: rnwood/smtp4dev:latest
+    env_file:
+      - ./.env
+    ports:
+      - 3000:80
+      - 25:25
+    restart: always
+
+  # tests:
+  #   build:
+  #     context: .
+  #     dockerfile: ./Dockerfile
+  #   env_file:
+  #     - ./.env
+  #   command: ["./wait-for-it.sh", "db:5432", "ptw"]
+  #   depends_on:
+  #     redis:
+  #       condition: service_healthy
+  #     db:
+  #       condition: service_healthy
+  #   tty: true
+  #   volumes:
+  #     - .:/app
+  #     - app-venv:/app/.venv  # Add for venv persistence
+  #   environment:
+  #     - PATH=/app/.venv/bin:$PATH  # Enable venv binaries
+  #   networks:
+  #     - backend
+  #   restart: unless-stopped
+
+  db:
+    env_file:
+      - ./.env
+    image: postgres:17
+    restart: always
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    ports:
+      - 5432:5432
+    command: 
+      - "postgres"
+      - "-c"
+      - "max_connections=200"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=768MB"
+      - "-c"
+      - "work_mem=5MB"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - backend  # Joins the custom network
+
+  nginx:
+    image: nginx:stable-alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - static_volume:/app/static
+      - media_volume:/app/media  
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  app-venv:
+  db-data:
+    driver: local
+  redis-data:
+    driver: local
+  static_volume:
+  media_volume:
